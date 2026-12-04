@@ -208,11 +208,54 @@ request origin, following Composer's conventions:
 ## Custom HTTP client
 
 Set `Client.HTTPClient` to control timeouts, transport, proxies, etc. When
-unset, a client with a 30s timeout is used.
+unset, a client with a 10s connect timeout and a 30s timeout per attempt is
+used.
+
+That default client is a copy of `http.DefaultTransport`, made on the first
+request and again when `http.DefaultTransport` is replaced. A replacement that
+is not an `*http.Transport`, such as a mock or a tracing wrapper, is used as it
+is, without the connect timeout. A change to a field of `http.DefaultTransport`
+after the first request is not picked up.
 
 ```go
 repo := repository.New("https://repo.example.com", auth)
 repo.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 ```
+
+## Retries
+
+GET requests are retried on transient failures, with either client. The
+status codes and the delays are the ones Composer uses; transport errors are
+retried more freely. POST requests, such as the security advisories API, are
+sent once.
+
+- Up to 3 retries: the first right away, the second after 100ms, the rest
+  after 500ms.
+- Transport errors: all of them, such as a failed connect, a timeout, a
+  connection that was reset or closed without a response, and a truncated
+  body. Only a certificate that fails verification is not retried.
+- Status codes 423, 425, 500, 502, 503, 504, 507 and 510.
+  A 429 only when it carries a `Retry-After` header.
+- `Retry-After`, as seconds or as an HTTP date, is waited out up to 60s.
+  A longer interval falls back to the delays above, or fails a 429.
+
+Before a retry the client's idle connections are closed, also those of a
+client set as `Client.HTTPClient`, so the retry does not reuse the connection
+that failed. When the retries run out, the last response is returned, or the
+last error with the number of attempts. Cancelling the context stops the
+retries.
+
+A request can wait for up to 60s three times when a server sends `Retry-After`,
+and for four timeouts when it does not answer. Pass a context with a deadline
+to limit that, or turn the retries off, for example when the caller retries
+itself:
+
+```go
+repo := repository.New("https://repo.example.com", auth)
+repo.DisableRetries = true
+```
+
+Every request is then sent once, and its response or error is returned as it
+is.
 
 To host your own repository, see [Serving a repository](./repository-server.md).
